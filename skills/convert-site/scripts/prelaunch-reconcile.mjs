@@ -4,8 +4,9 @@
 // decision that kept it, plus the narrow rules (the kit's form-id placeholder, the predecessor
 // checks that misread the trailing-slash rules, a live site with no sitemap). Everything else blocks.
 // Pure: reads files only. Exit codes: 0 nothing blocks, 1 something blocks, 2 usage or input error.
+import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { assertNodeVersion } from './lib/node-version.mjs';
@@ -218,8 +219,20 @@ export function loadBaseline(dir, captureDir = null) {
     },
     servedIcon: (pattern) => [...files].some((p) => pattern.test(p)) || assets.some((a) => a.status === 200 && a.url && pattern.test(pathnameOf(a.url) ?? '')),
     anyFile: (pattern) => [...files].some((p) => pattern.test(p)),
+    // The paths of live's own files (status 200) that match, from the capture's asset index.
+    liveFiles: (pattern) => assets.filter((a) => a.status === 200 && a.url && pattern.test(pathnameOf(a.url) ?? '')).map((a) => pathnameOf(a.url)),
     isMedia: (path) => mediaPaths.has(path),
+    // capture/live-files.json: { "/path": sha256 } of files fetched from live and kept as served.
+    liveFileHash: (path) => captured('live-files.json', {})[path] ?? null,
+    isLiveFile(dirRoot, label) {
+      const rel = String(label).replace(/^(?:public|dist)\//, '');
+      const want = captured('live-files.json', {})[`/${rel}`];
+      const file = join(dirRoot, label);
+      if (!want || !existsSync(file)) return false;
+      return createHash('sha256').update(readFileSync(file)).digest('hex') === want;
+    },
     pagesWithOgImage: (image) => Object.keys(allSeo).filter((p) => sameUrl(allSeo[p].og?.image, image)),
+    hasLiveRobots: () => Boolean(captureDir) && existsSync(join(captureDir, 'robots.txt')),
     // The Sitemap: URLs of the live robots.txt the capture saved, [] without it.
     liveSitemapLines: () => {
       const file = captureDir ? join(captureDir, 'robots.txt') : null;
@@ -305,7 +318,8 @@ export function loadFailing(file) {
 
 // A row on a page: the baseline page it names, or a failing row when live had no such page.
 function onPage(base, rel, field, text, compare) {
-  const page = base.page(rel) === NOT_FOUND ? NOT_FOUND : base.page(relPath(rel));
+  // A page linked with its extension (about.html) is that path on live before it is /about.
+  const page = base.page(rel) === NOT_FOUND ? NOT_FOUND : (base.page(`/${String(rel).trim().replace(/^\/+/, '')}`) ?? base.page(relPath(rel)));
   if (page === null) return { text, field, paths: [relPath(rel)], ok: false, reason: `live has no page at ${relPath(rel)}` };
   const reason = compare(base.seo(page), page);
   return { text, field, paths: [page], ok: reason === null, reason };
@@ -328,6 +342,28 @@ const ROWS = {
     const m = /^(\S+) has (\d+) h1 elements$/.exec(value);
     if (!m) return null;
     return [onPage(base, m[1], 'h1', value, (seo) => ((seo.h1 ?? []).length === Number(m[2]) ? null : `live recorded ${(seo.h1 ?? []).length}`))];
+  },
+  'output.internal-refs': (base, value, _detail, env) => {
+    const m = /^(\S+) -> (\S+)$/.exec(value);
+    if (!m) return null;
+    // Cloudflare's email obfuscation links to /cdn-cgi/l/email-protection and its decode script rewrites them in the
+    // browser; the link is live's own while the build serves that script.
+    const decoded = m[2].startsWith('/cdn-cgi/l/email-protection') && hasEmailDecode(env?.dist);
+    // A link the links gate already accepted as broken on live itself (exceptions.json) is live's own.
+    const brokenOnLive = liveBrokenLinks(env?.dir).has(m[2]);
+    const ok = decoded || brokenOnLive;
+    return [{ text: value, field: 'link', paths: [], ok, reason: ok ? null : 'not a link a script in the build resolves at run time, nor one live itself had broken' }];
+  },
+  'placeholders.dev-host': (base, value, _detail, env) => {
+    const m = /^(.+):(\d+) — (.+)$/.exec(value);
+    if (!m) return null;
+    const ok = Boolean(env?.dir) && base.isLiveFile(env.dir, m[1]);
+    return [{ text: value, field: 'placeholder text', paths: [], ok, reason: ok ? null : 'not a file live serves unchanged (capture/live-files.json)' }];
+  },
+  'output.404-page': (base, value) => {
+    const m = /^(\S+) has no noindex, so search engines may index the error page$/.exec(value);
+    if (!m) return null;
+    return [onPage(base, m[1], 'robots', value, (seo) => (/\bnoindex\b/i.test(seo.robots ?? '') ? `live recorded robots "${seo.robots}"` : null))];
   },
   'output.canonical': (base, value) => {
     const check = (rel, test) => [onPage(base, rel, 'canonical', value, (seo) => (test(seo.canonical) ? null : `live recorded canonical ${seo.canonical ?? 'none'}`))];
@@ -367,7 +403,7 @@ const ROWS = {
     if (!m) return null;
     return [onPage(base, m[1], 'robots', value, (seo) => (/\bnoindex\b/i.test(seo.robots ?? '') ? `live recorded robots "${seo.robots}"` : null))];
   },
-  'output.favicon-set': (base, value) => {
+  'output.favicon-set': (base, value, _detail, env) => {
     const row = (paths, ok, reason) => [{ text: value, field: 'favicon', paths, ok, reason: ok ? null : reason }];
     let m = /^(\S+) is missing$/.exec(value);
     if (m) {
@@ -376,7 +412,13 @@ const ROWS = {
       if (status === null) return row([path], false, `the capture never asked for ${path}, so it cannot say live lacked it`);
       return row([path], status !== 200, `live served ${path}`);
     }
-    if (value.startsWith('neither favicon.svg nor')) return row(['/favicon.svg'], !base.servedIcon(/^\/(?:.*\/)?(favicon\.svg|(favicon|icon)-[\w.]*\.png)$/i), 'live served a scalable or sized icon');
+    if (value.startsWith('neither favicon.svg nor')) {
+      const icon = /^\/(?:.*\/)?(favicon\.svg|(favicon|icon)-[\w.]*\.png)$/i;
+      // The icons live links sit in a folder of their own: kept at the same path in the build, they are live's.
+      const kept = base.liveFiles(icon);
+      const keptInBuild = kept.length > 0 && env?.dist && kept.every((p) => existsSync(join(env.dist, p.replace(/^\//, ''))));
+      return row(['/favicon.svg'], keptInBuild || !base.servedIcon(icon), 'live served a scalable or sized icon');
+    }
     m = /^apple-touch-icon\.png is (\d+x\d+)/.exec(value);
     if (m) {
       const live = base.livePngSize('/apple-touch-icon.png');
@@ -443,7 +485,7 @@ const LIVE_COUNTS = {
 
 // placeholders.copy: a page row is live when its baseline text, title or description shows the
 // same string; a source row is live when a live page row matched the same string.
-function placeholderRows(base, evidence) {
+function placeholderRows(base, evidence, env) {
   const rows = evidence.map(({ value }) => {
     const m = /^(.+):(\d+) — (.+)$/.exec(value);
     if (!m) return { text: value, field: 'placeholder text', paths: [], ok: false, reason: 'row not understood' };
@@ -455,6 +497,8 @@ function placeholderRows(base, evidence) {
         return shown.includes(match.toLowerCase()) ? null : `live did not show "${match}"`;
       });
     }
+    // A script live served, kept byte for byte: the strings in it are live's own.
+    if (env?.dir && base.isLiveFile(env.dir, label)) return { text: value, field: 'placeholder text', paths: [`/${rel}`], ok: true, reason: null, note: 'a file live serves, unchanged' };
     return { text: value, field: 'placeholder text', match, paths: [], ok: null };
   });
   for (const row of rows.filter((r) => r.ok === null)) {
@@ -469,7 +513,7 @@ function placeholderRows(base, evidence) {
 
 // --------------------------------------------------------------------------- the reconciliation
 
-const listedCount = (detail) => Number((/^(\d+)\b/.exec(detail) ?? /^none of the (\d+)\b/.exec(detail) ?? [])[1] ?? 0);
+const listedCount = (detail) => Number((/^(\d+)\s/.exec(detail) ?? /^none of the (\d+)\b/.exec(detail) ?? [])[1] ?? 0);
 
 // No remote: `git remote` in dir prints nothing (a folder git does not know counts as no remote).
 function hasRemote(dir) {
@@ -527,6 +571,16 @@ function narrow(check, env, base, decisions) {
     const robotsFile = join(env.dist, 'robots.txt');
     const built = existsSync(robotsFile) ? sitemapLines(readFileSync(robotsFile, 'utf8')) : [];
     const rows = values.map((text) => {
+      if (text === 'robots.txt contains "Disallow: /", which blocks the whole site') {
+        // Only the group every crawler falls back to blocks the site; a named bot's group (an AI crawler opted out) does not.
+        const ok = existsSync(robotsFile) && !wildcardBlocks(readFileSync(robotsFile, 'utf8'));
+        return { text, ok, reason: ok ? null : 'the group for every crawler (User-agent: *) disallows /' };
+      }
+      if (text === 'robots.txt names no Sitemap:') {
+        // live's robots.txt named none either (capture/robots.txt), and the build names none
+        const ok = base.hasLiveRobots() && base.liveSitemapLines().length === 0 && built.length === 0;
+        return { text, ok, reason: ok ? null : 'live named a Sitemap: in robots.txt, or the capture saved none' };
+      }
       const host = /^the Sitemap: line points at (\S+), not /.exec(text)?.[1];
       if (!host) return { text, ok: false, reason: 'not an off-host Sitemap: line' };
       // pre-launch names the hostname (no port).
@@ -545,6 +599,46 @@ function narrow(check, env, base, decisions) {
     return { ok: rows.every((r) => r.ok), rule: 'no-sitemap', decision: ids.join(', ') || null, rows };
   }
   return undefined;
+}
+
+// The link targets exceptions.json keeps as they are (from equals to): the links gate holds each to what live had.
+function liveBrokenLinks(dir) {
+  const file = dir ? join(dir, 'exceptions.json') : null;
+  if (!file || !existsSync(file)) return new Set();
+  try {
+    return new Set(JSON.parse(readFileSync(file, 'utf8')).filter((e) => e.field === 'link' && e.from === e.to).map((e) => String(e.from).split(/[?#]/)[0]));
+  } catch {
+    return new Set();
+  }
+}
+
+// Does the build hold Cloudflare's email-decode script (the one that turns /cdn-cgi/l/email-protection links back)?
+function hasEmailDecode(dist) {
+  const root = dist ? join(dist, 'cdn-cgi', 'scripts') : null;
+  if (!root || !existsSync(root)) return false;
+  return readdirSync(root, { withFileTypes: true }).some((e) => e.isDirectory() && existsSync(join(root, e.name, 'cloudflare-static', 'email-decode.min.js')));
+}
+
+// Does a robots.txt disallow / for every crawler (a User-agent: * group)?
+function wildcardBlocks(text) {
+  let agents = [];
+  let open = false;
+  for (const raw of text.split(/\r\n|\r|\n/)) {
+    const line = raw.replace(/#.*$/, '').trim();
+    const sep = line.indexOf(':');
+    if (sep === -1) continue;
+    const name = line.slice(0, sep).trim().toLowerCase();
+    const value = line.slice(sep + 1).trim();
+    if (name === 'user-agent') {
+      if (!open) agents = [];
+      agents.push(value);
+      open = true;
+      continue;
+    }
+    open = false;
+    if (name === 'disallow' && value === '/' && agents.includes('*')) return true;
+  }
+  return false;
 }
 
 // The file the build serves for a url path, as pre-launch resolves it (plus a feed's index.xml).
@@ -602,7 +696,7 @@ export function reconcile(failing, base, decisions, env = { dir: '.', dist: 'dis
     }
     const parse = ROWS[check.id];
     let rows;
-    if (check.id === 'placeholders.copy') rows = placeholderRows(base, check.evidence);
+    if (check.id === 'placeholders.copy') rows = placeholderRows(base, check.evidence, env);
     else if (parse) {
       rows = check.evidence.flatMap(({ value }) => parse(base, String(value), check.detail, env)
         ?? [{ text: String(value), paths: [], ok: false, reason: 'row not understood' }]);

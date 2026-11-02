@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
@@ -424,9 +425,88 @@ test('output.robots-txt is accepted when every off-host Sitemap: line is one the
   const staging = await at([check('the Sitemap: line points at staging.example.com, not www.fixture-roofing.test')]);
   assert.equal(staging.code, 1, 'a host live never named blocks');
 
-  build(['https://sister.example.com/sitemap_index.xml']);
-  const blocked = await at([check(sister, 'robots.txt contains "Disallow: /", which blocks the whole site')]);
-  assert.equal(blocked.code, 1, 'any other robots.txt problem still blocks');
+  const everyone = 'robots.txt contains "Disallow: /", which blocks the whole site';
+  writeFileSync(join(site, 'dist', 'robots.txt'), 'User-agent: *\nDisallow: /\n\nSitemap: https://sister.example.com/sitemap_index.xml\n');
+  const blocked = await at([check(sister, everyone)]);
+  assert.equal(blocked.code, 1, 'a Disallow: / for every crawler still blocks');
+
+  // A Disallow: / under a named bot (an AI crawler the site opts out of) leaves search engines in.
+  writeFileSync(join(site, 'dist', 'robots.txt'), 'User-agent: *\nAllow: /\n\nUser-agent: ClaudeBot\nUser-agent: CCBot\nDisallow: /\n');
+  const bots = await at([check(everyone)]);
+  assert.equal(bots.code, 0, bots.stdout + bots.stderr);
+});
+
+test('placeholders.dev-host and placeholders.copy: a script live serves, kept byte for byte, is live\'s own; an edited one blocks', async () => {
+  const live = join(root, 'vendor-capture');
+  cpSync(capture, live, { recursive: true });
+  const site = join(root, 'vendor-site');
+  mkdirSync(join(site, 'dist', 'bundle'), { recursive: true });
+  mkdirSync(join(site, 'public', 'bundle'), { recursive: true });
+  const source = 'var u="http://localhost:3000";var t="{{count}}";';
+  writeFileSync(join(site, 'dist', 'bundle', 'a.js'), source);
+  writeFileSync(join(site, 'public', 'bundle', 'a.js'), source);
+  const sha = (text) => createHash('sha256').update(text).digest('hex');
+  writeFileSync(join(live, 'live-files.json'), JSON.stringify({ '/bundle/a.js': sha(source) }));
+  const planFile = planWith('plan-vendor', ['d2', 'placeholders.dev-host: vendor scripts stay as live serves them'], ['d3', 'placeholders.copy: vendor scripts stay as live serves them']);
+  const checks = [
+    failing('placeholders.dev-host', '1 development host reference in 1 file', ['dist/bundle/a.js:1 — localhost'], 'file'),
+    failing('placeholders.copy', '1 placeholder string in 1 file', ['public/bundle/a.js:1 — {{count}}'], 'file'),
+  ];
+  const at = () => run(['--findings', gateFile(checks), '--baseline', baseline, '--plan', planFile, '--capture', live, '--dir', site, '--json']);
+  const ok = await at();
+  assert.equal(ok.code, 0, ok.stdout + ok.stderr);
+  writeFileSync(join(site, 'dist', 'bundle', 'a.js'), `${source}//edited`);
+  assert.equal((await at()).code, 1, 'a file that is not what live served blocks');
+});
+
+test('output.internal-refs: Cloudflare email-protection links are live\'s while the build serves the decode script', async () => {
+  const site = join(root, 'email-site');
+  mkdirSync(join(site, 'dist'), { recursive: true });
+  const planFile = planWith('plan-email', ['d2', 'output.internal-refs: references kept as captured']);
+  const rows = ['index.html -> /cdn-cgi/l/email-protection#abc', 'about/index.html -> /cdn-cgi/l/email-protection'];
+  const at = (extraRows = []) => run(['--findings', gateFile([failing('output.internal-refs', '2 references in the build point at paths no file would serve', [...rows, ...extraRows], 'file')]), '--baseline', baseline, '--plan', planFile, '--capture', capture, '--dir', site, '--json']);
+  assert.equal((await at()).code, 1, 'without the decode script they are broken links');
+  mkdirSync(join(site, 'dist', 'cdn-cgi', 'scripts', 'x', 'cloudflare-static'), { recursive: true });
+  writeFileSync(join(site, 'dist', 'cdn-cgi', 'scripts', 'x', 'cloudflare-static', 'email-decode.min.js'), '//');
+  assert.equal((await at()).code, 0);
+  assert.equal((await at(['index.html -> /gone/'])).code, 1, 'any other missing path still blocks');
+});
+
+test('output.robots-txt: no Sitemap: line is accepted when live\'s robots.txt named none either', async () => {
+  const live = join(root, 'nosm-capture');
+  cpSync(capture, live, { recursive: true });
+  const site = join(root, 'nosm-site');
+  mkdirSync(join(site, 'dist'), { recursive: true });
+  writeFileSync(join(site, 'dist', 'robots.txt'), 'User-agent: *\nAllow: /\n');
+  const row = 'robots.txt names no Sitemap:';
+  const at = () => run(['--findings', gateFile([failing('output.robots-txt', row, [row], 'text')]), '--baseline', baseline, '--plan', bare, '--capture', live, '--dir', site, '--json']);
+  writeFileSync(join(live, 'robots.txt'), 'User-agent: *\nAllow: /\n');
+  assert.equal((await at()).code, 0);
+  writeFileSync(join(live, 'robots.txt'), 'User-agent: *\nSitemap: https://www.fixture-roofing.test/sitemap.xml\n');
+  assert.equal((await at()).code, 1, 'live had a sitemap: the build must too');
+});
+
+test('output.internal-refs: a link exceptions.json keeps as broken on live is live\'s own', async () => {
+  const site = join(root, 'brokenlive-site');
+  mkdirSync(join(site, 'dist'), { recursive: true });
+  const planFile = planWith('plan-brokenlive', ['d2', 'output.internal-refs: references kept as captured']);
+  writeFileSync(join(site, 'exceptions.json'), JSON.stringify([{ path: '/', field: 'link', from: '/old.less', to: '/old.less', reason: 'broken on live', approvedBy: 'kit' }]));
+  const row = (ref) => `index.html -> ${ref}`;
+  const at = (ref) => run(['--findings', gateFile([failing('output.internal-refs', '1 reference in the build point at paths no file would serve', [row(ref)], 'file')]), '--baseline', baseline, '--plan', planFile, '--capture', capture, '--dir', site, '--json']);
+  assert.equal((await at('/old.less')).code, 0);
+  assert.equal((await at('/other.less')).code, 1);
+});
+
+test('output.404-page: a 404 without noindex is accepted when live had none and a decision names the check; one live noindexed blocks', async () => {
+  const row = '404.html has no noindex, so search engines may index the error page';
+  const planFile = planWith('plan-404-noindex', ['d2', 'output.404-page: the 404 page keeps its head, as live']);
+  const check = [failing('output.404-page', row, [row], 'file')];
+  const ok = await reconcile(check, { planFile, captureDir: notFoundCapture('capture-404-plain') });
+  assert.equal(ok.code, 0, ok.stdout);
+  assert.equal(parsed(ok).accepted[0].decision, 'd2');
+  const noindexed = notFoundCapture('capture-404-noindex', { head: '<title>x</title><meta name="robots" content="noindex">' });
+  assert.equal((await reconcile(check, { planFile, captureDir: noindexed })).code, 1);
+  assert.equal((await reconcile(check, { planFile: bare, captureDir: notFoundCapture('capture-404-nodecision') })).code, 1, 'no decision, no acceptance');
 });
 
 // A copy of the baseline with seo.json rows changed by edit(seo) and extra routes appended.
