@@ -36,6 +36,11 @@ Narrow rules that need no decision:
                                   (the form id is still on the needs-you list)
   predecessor.wildcard-redirects  every row is one of the kit's trailing-slash rules
   predecessor.redirect-chains     every row is a slash-only loop (/about -> /about)
+  framework.trailing-slash        the build read again the way the check reads it gives the same counts, every link in the form the
+                                  policy forbids is one live's own captured HTML (capture/pages) carries or a <dist>/_redirects
+                                  rule serves (pre-launch skips absolute URLs, so the root-relative ones copied from live are
+                                  all it counts), and every flagged redirect is a 200 rewrite in <dist>/_redirects to a file
+                                  with an extension that the build holds (a feed at its slash URL)
   predecessor.coverage            the row is "no sitemap could be fetched", the capture saved no
                                   live sitemap (baseline/sitemaps.json, capture/sitemaps/index.json),
                                   and every page the crawl found at 200 (baseline/routes.json) is
@@ -241,6 +246,17 @@ export function loadBaseline(dir, captureDir = null) {
     // Whether live published a sitemap: one the capture saved (baseline/sitemaps.json) or one
     // capture/sitemaps/index.json records answering 200.
     hadSitemap: () => read('sitemaps.json', []).length > 0 || captured(join('sitemaps', 'index.json'), []).some((s) => s.status === 200),
+    // The root-relative <a href> paths, as written, in the HTML the capture saved (capture/pages): the links live itself carries.
+    liveLinkPaths() {
+      const out = new Set();
+      const root = captureDir ? join(captureDir, 'pages') : null;
+      if (!root || !existsSync(root)) return out;
+      for (const rel of distFiles(root)) {
+        if (!/\.html?$/i.test(rel)) continue;
+        for (const path of anchorPaths(readFileSync(join(root, rel), 'utf8'))) out.add(path);
+      }
+      return out;
+    },
     // The pages the crawl found answering 200 (not media).
     crawled: () => routes.filter((r) => r.status === 200 && r.kind !== 'media').map((r) => r.path),
     // Every page live served, the captured 404 page included, as [path, seo row].
@@ -563,6 +579,7 @@ function narrow(check, env, base, decisions) {
     });
     return { ok: rows.every((r) => r.ok), rule: 'slash', decision: null, rows };
   }
+  if (check.id === 'framework.trailing-slash') return trailingSlashRows(check, values, env, base);
   if (check.id === 'output.robots-txt') {
     const live = new Set(base.liveSitemapLines());
     const robotsFile = join(env.dist, 'robots.txt');
@@ -646,6 +663,89 @@ function redirectRules(dist) {
 function redirectServes(dist, path) {
   const clean = normalizePath(path);
   return redirectRules(dist).some((re) => re.test(clean));
+}
+
+// ---- framework.trailing-slash
+const ANCHOR = /<a\b[^>]*\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/gi;
+
+// The root-relative page links of an HTML text, as pre-launch counts them for this check: not the root, not a file with an
+// extension, query and fragment dropped, the path kept as written (so its trailing slash is the form).
+function* anchorPaths(html) {
+  for (const found of html.matchAll(ANCHOR)) {
+    const href = (found[1] ?? found[2] ?? found[3] ?? '').trim();
+    if (!href.startsWith('/') || href.startsWith('//')) continue;
+    const path = href.split(/[?#]/)[0];
+    if (path === '/' || /\.[a-z0-9]{2,5}$/i.test(path)) continue;
+    yield path;
+  }
+}
+
+// The rules of <dist>/_redirects as { from, to, status }, in written order.
+function redirectEntries(dist) {
+  const file = dist ? join(dist, '_redirects') : null;
+  if (!file || !existsSync(file)) return [];
+  const out = [];
+  for (const line of readFileSync(file, 'utf8').split(/\r\n|\r|\n/)) {
+    const t = line.trim();
+    if (t === '' || t.startsWith('#')) continue;
+    const [from, to, status] = t.split(/\s+/);
+    if (from && to) out.push({ from, to, status: String(status ?? '301').replace(/!$/, '') });
+  }
+  return out;
+}
+
+// framework.trailing-slash fails when the links the check can read (root-relative ones; an absolute URL is skipped) are mostly
+// in the form the policy forbids, or a redirect destination is. Accepted when the build is read again the way the check reads it
+// and every link in the forbidden form is one live's own captured HTML carries or a _redirects rule serves, and every
+// flagged rule is a 200 rewrite to a file with an extension that the build holds (a feed at its slash URL).
+function trailingSlashRows(check, values, env, base) {
+  const listed = String(check.detail ?? '').split('; ').length;
+  const rows = [];
+  const bad = (text, reason) => rows.push({ text, ok: false, reason });
+  const good = (text) => rows.push({ text, ok: true, reason: null });
+  const entries = redirectEntries(env?.dist);
+  const forbiddenPaths = new Map();
+  let total = 0;
+  if (env?.dist && existsSync(env.dist)) {
+    for (const rel of distFiles(env.dist)) {
+      if (!/\.html?$/i.test(rel)) continue;
+      for (const path of anchorPaths(readFileSync(join(env.dist, rel), 'utf8'))) {
+        total += 1;
+        forbiddenPaths.set(path, [...(forbiddenPaths.get(path) ?? []), rel]);
+      }
+    }
+  }
+  for (const text of values) {
+    let m = /^the config says (\w+), and (\d+) of (\d+) internal links use the (\w+) form$/.exec(text);
+    if (m) {
+      const [, policy, count, all, form] = m;
+      const wrongForm = (path) => (path.endsWith('/') ? 'always' : 'never') === form;
+      const wrong = [...forbiddenPaths].filter(([path]) => wrongForm(path));
+      const wrongCount = wrong.reduce((n, [, pages]) => n + pages.length, 0);
+      if (form === policy) { bad(text, 'the links use the form the policy asks for'); continue; }
+      if (total !== Number(all) || wrongCount !== Number(count)) { bad(text, `the build holds ${wrongCount} of ${total} such links, not ${count} of ${all}: the count cannot be reproduced`); continue; }
+      const live = base.liveLinkPaths();
+      const strays = wrong.filter(([path]) => !live.has(path) && !redirectServes(env.dist, path));
+      if (strays.length) { bad(text, `${strays.length} link path(s) are neither in live's captured HTML nor served by a _redirects rule, for example ${strays[0][0]} on ${strays[0][1][0]}`); continue; }
+      good(text);
+      continue;
+    }
+    m = /^the redirect (\S+) -> (\S+) uses the (\w+) form against a (\w+) policy$/.exec(text);
+    if (m) {
+      const [, from, to] = m;
+      const entry = entries.find((e) => e.from === from && e.to === to);
+      const file = to.startsWith('/') && /\.[a-z0-9]{2,5}$/i.test(to) ? join(env.dist, to.replace(/^\/+/, '')) : null;
+      if (!entry) bad(text, `no ${from} rule in ${env.dist}/_redirects`);
+      else if (entry.status !== '200') bad(text, `the rule is a ${entry.status}, not a 200 rewrite`);
+      else if (!file) bad(text, `${to} is not a file with an extension`);
+      else if (!existsSync(file)) bad(text, `${to} is not in the build`);
+      else good(text);
+      continue;
+    }
+    bad(text, 'row not understood');
+  }
+  if (rows.length !== listed) rows.push({ text: check.detail, ok: false, reason: `pre-launch listed ${values.length} of ${listed} rows: the rest cannot be compared` });
+  return { ok: rows.every((r) => r.ok), rule: 'trailing-slash-live', decision: null, rows };
 }
 
 // Does a robots.txt disallow / for every crawler (a User-agent: * group)?
@@ -829,6 +929,7 @@ function lines(result) {
       if (a.rule === 'slash') out.push(`accepted  ${a.id}: ${r.text} — trailing-slash rule (known launch-skills limitation)`);
       else if (a.rule === 'form-id') out.push(`accepted  ${a.id}: ${r.text} — form id pending (needs you)`);
       else if (a.rule === 'no-remote') out.push(`accepted  ${a.id}: ${r.text} — no remote yet; the push is on the needs-you list`);
+      else if (a.rule === 'trailing-slash-live') out.push(`accepted  ${a.id}: ${r.text} — links copied from live or served by a _redirects rule; a feed served by a 200 rewrite`);
       else if (a.rule === 'live-robots') out.push(`accepted  ${a.id}: ${r.text} — the live robots.txt carried this Sitemap: line`);
       else if (a.rule === 'no-sitemap') out.push(`accepted  ${a.id}: ${r.text} — live publishes no sitemap; every page the crawl found is built${a.decision ? ` or decided (${a.decision})` : ''}`);
       else if (r.note) out.push(`accepted  ${a.id}: ${r.text} — ${r.note} (${r.decision})`);

@@ -537,6 +537,48 @@ test('output.internal-refs: references cut at pre-launch\'s cap are read from th
   assert.match(JSON.stringify(parsed(stray).blocking), /resolve to nothing a _redirects rule or live serves, for example p21\/index\.html -> \/missing/);
 });
 
+test('framework.trailing-slash: accepted when each link in the forbidden form is live\'s own or served by a _redirects rule and each flagged rule is a 200 rewrite to a file', async () => {
+  const site = join(root, 'slash-site');
+  const dist = join(site, 'dist');
+  const live = join(root, 'slash-capture');
+  mkdirSync(join(live, 'pages'), { recursive: true });
+  mkdirSync(join(dist, 'feed'), { recursive: true });
+  writeFileSync(join(live, 'pages', 'home.html'), '<a href="/review">r</a><a href="/cdn-cgi/l/email-protection#ab">e</a><a href="/contact-us">c</a><a href="/about/">a</a>');
+  writeFileSync(join(dist, 'index.html'), '<a href="/review">r</a><a href="/cdn-cgi/l/email-protection#ab">e</a><a href="/contact-us">c</a><a href="/about/">a</a><a href="https://x.test/blog">absolute: skipped</a><a href="/logo.png">asset: skipped</a>');
+  writeFileSync(join(dist, 'feed', 'index.xml'), '<rss/>');
+  const setRules = (...lines) => writeFileSync(join(dist, '_redirects'), `${lines.join('\n')}\n`);
+  const GOOD = ['/feed/ /feed/index.xml 200', '/review https://g.page/r/abc 301', '/contact-us /contact-us/ 301'];
+  setRules(...GOOD);
+  const head = 'the config says always, and 3 of 4 internal links use the never form';
+  const feedRow = 'the redirect /feed/ -> /feed/index.xml uses the never form against a always policy';
+  const at = (rows = [head, feedRow], detail = rows.join('; '), json = true) => run(['--findings', gateFile([failing('framework.trailing-slash', detail, rows, 'text')]), '--baseline', baseline, '--plan', bare, '--capture', live, '--dir', site, ...(json ? ['--json'] : [])]);
+  const ok = await at();
+  assert.equal(ok.code, 0, ok.stdout);
+  assert.equal(parsed(ok).accepted[0].rule, 'trailing-slash-live');
+  const text = await at(undefined, undefined, false);
+  assert.equal(text.code, 0, text.stderr);
+  assert.match(text.stdout, /^accepted {2}framework\.trailing-slash: the redirect \/feed\/ -> \/feed\/index\.xml .* a feed served by a 200 rewrite$/m);
+
+  assert.equal((await at([head.replace('3 of 4', '2 of 4'), feedRow])).code, 1, 'a count the build does not reproduce blocks');
+  writeFileSync(join(dist, 'about.html'), '<a href="/shop">s</a>');
+  const stray = await at([head.replace('3 of 4', '4 of 5').replace(/of 4/, 'of 5'), feedRow]);
+  assert.equal(stray.code, 1);
+  assert.match(JSON.stringify(parsed(stray).blocking), /neither in live's captured HTML nor served by a _redirects rule, for example \/shop on about\.html/);
+  rmSync(join(dist, 'about.html'));
+
+  setRules(...GOOD.map((l) => l.replace('/feed/index.xml 200', '/feed/index.xml 301')));
+  assert.match(JSON.stringify(parsed(await at()).blocking), /the rule is a 301, not a 200 rewrite/);
+  setRules('/feed/ /feed/ 200', ...GOOD.slice(1));
+  assert.match(JSON.stringify(parsed(await at([head, 'the redirect /feed/ -> /feed/ uses the always form against a never policy'])).blocking), /not a file with an extension/);
+  setRules(...GOOD.map((l) => l.replace('/feed/index.xml', '/feed/gone.xml')));
+  assert.match(JSON.stringify(parsed(await at([head, feedRow.replace('index.xml', 'gone.xml')])).blocking), /is not in the build/);
+  setRules(...GOOD);
+  assert.equal((await at([head, feedRow, 'something else is wrong'])).code, 1, 'a row it does not understand blocks');
+  assert.equal((await at([head, feedRow], `${head}; ${feedRow}; a third problem pre-launch cut`)).code, 1, 'rows cut at the cap block');
+  rmSync(join(live, 'pages', 'home.html'));
+  assert.equal((await at()).code, 1, 'without live\'s captured HTML only the _redirects rules count: the email links are no longer explained');
+});
+
 test('output.404-page: a 404 without noindex is accepted when live had none and a decision names the check; one live noindexed blocks', async () => {
   const row = '404.html has no noindex, so search engines may index the error page';
   const planFile = planWith('plan-404-noindex', ['d2', 'output.404-page: the 404 page keeps its head, as live']);

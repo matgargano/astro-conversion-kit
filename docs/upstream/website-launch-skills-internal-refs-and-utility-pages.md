@@ -1,4 +1,4 @@
-# Upstream: `output.internal-refs` and `output.noindex-utility-pages` false positives
+# Upstream: `output.internal-refs`, `output.noindex-utility-pages` and `framework.trailing-slash` false positives
 
 For [website-launch-skills](https://github.com/ethanplusai/website-launch-skills), file `skills/pre-launch/scripts/lib/output.mjs`.
 The kit vendors that skill and must not edit it here (see AGENTS.md), so the change is written down for upstream. The kit
@@ -30,7 +30,30 @@ an article whose title contains a utility word is an article, and `/thank-you/`,
 
 `confirmed`, `confirmation` and `successful` are listed because the substring match used to catch them.
 
-## Diff
+## 3. `framework.trailing-slash`: absolute links hide the real form, and a 200 rewrite is not a redirect hop
+
+File: `skills/pre-launch/scripts/lib/framework.mjs` (`linkForms` and the `ctx.redirects.rules` loop). Not written as a diff: the right
+fix is a choice for upstream. Found on a1applianceshop.com (policy `always`), where the check reported
+`the config says always, and 138 of 141 internal links use the never form` plus three redirects.
+
+1. **Absolute URLs are skipped.** `linkForms` counts only hrefs that start with `/`. The site's page links are all absolute
+   (`https://a1applianceshop.com/about-us/`, the slash form), so they are not counted, and the only root-relative links left are
+   ones copied from live that cannot be changed: `/cdn-cgi/l/email-protection#...` (70, Cloudflare email obfuscation, rewritten
+   to `mailto:` in the browser by the decode script), `/review` (67, a `_redirects` 301 to a Google review page) and `/contact-us` (1).
+   Suggestion: resolve an href against the production origin the way `sameOriginPath` does in `output.mjs`, so an absolute link
+   on the production host counts, and skip `/cdn-cgi/` (a host-provided path, not a page of the site).
+2. **A link a `_redirects` rule serves is not a page link in the wrong form.** `/review` is answered by a rule; there is no page
+   whose form to choose. Skip a path a redirect rule serves, as in section 1 above.
+3. **A 200 rewrite to a file with an extension is not a hop.** The rule `/feed/ /feed/index.xml 200` serves the feed at its slash
+   URL, which is the only way a static host can; `rule.to` ends in a file name, so "the destination is in the never form" is
+   meaningless for it. In the redirect loop, skip a rule whose status is 200 and whose destination has a file extension (the same
+   test `linkForms` already applies to links: `/\.[a-z0-9]{2,5}$/i`).
+
+Until this lands, `prelaunch-reconcile.mjs` accepts the check when the build, read again the way the check reads it, gives the same
+counts, every link in the forbidden form is in live's captured HTML (`capture/pages`) or served by a `_redirects` rule, and every
+flagged rule is a 200 rewrite in `dist/_redirects` to a file with an extension that the build holds.
+
+## Diff (sections 1 and 2)
 
 Against `0fbb707`. Checked on a scratch copy with a fabricated build: `/review` (301 rule) no longer reported, `/gone` (404
 rule) and `/missing` still are; `/thank-you`, `/demo`, `/order-confirmation` still flagged; the `customer-success-stories-...` and
