@@ -237,3 +237,16 @@ test('a sitemap URL with lower-case percent escapes matches the page (RFC 3986: 
   writeFileSync(join(dist, 'sitemap.xml'), `<urlset><url><loc>${origin}/cafe/</loc></url></urlset>`);
   assert.equal(checkSitemaps({ dist, capture, routes, compareOrigin: origin }).failures.length, 2, 'another URL still fails');
 });
+
+test('a paginated archive (/page/2/) at 200 is not expected in the sitemap', () => {
+  const dist = mkdtempSync(join(root, 'dist-paginated-'));
+  const origin = 'https://www.example.com';
+  writeFileSync(join(dist, 'sitemap.xml'), `<urlset><url><loc>${origin}/blog/</loc></url></urlset>`);
+  const routes = [
+    { path: '/blog/', status: 200, kind: 'archive' },
+    { path: '/blog/page/2/', status: 200, kind: 'archive' },
+  ];
+  const results = checkSitemaps({ dist, capture, routes, compareOrigin: origin });
+  assert.deepEqual(results.failures, []);
+  assert.equal(results.checked, 1);
+});

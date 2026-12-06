@@ -19,7 +19,8 @@ const OPTIONS = {
   origin: { type: 'string', default: '', description: 'the origin the sitemap URLs must be on (default: canonicalOrigin in baseline/meta.json)' },
 };
 const NOTES = `
-Expected in the sitemap: every page, post and archive route at 200 without noindex. The sitemap
+Expected in the sitemap: every page, post and archive route at 200 without noindex, except
+paginated archives (a path ending in /page/<number>/), which Yoast and WordPress core never list. The sitemap
 files read are sitemap-index.xml, sitemap_index.xml, sitemap.xml and every live sitemap name in
 baseline/sitemaps.json (wp-sitemap.xml, sitemap_index.xml, page-sitemap.xml, ...), each one that
 exists in dist. A sitemap index is followed to its child sitemaps in dist. Each file that no
@@ -130,8 +131,11 @@ export function robotsSitemapFailures(dist, compareOrigin, live = [], ownOrigins
 // %e2 and %E2 are the same octet (RFC 3986 6.2.2.1), so URLs compare with upper-case escapes.
 const upperEscapes = (url) => url?.replace(/%[0-9a-f]{2}/gi, (m) => m.toUpperCase()) ?? null;
 
+// Yoast and WordPress core never list paginated archive routes (/page/2/), so they are not expected.
+const isPaginated = (path) => /\/page\/\d+\/$/.test(decode(path));
+
 export function checkSitemaps({ dist, capture, routes, compareOrigin, ownOrigins = [], excluded = [], sitemaps = [], paths = () => true }) {
-  const pages = routes.filter((r) => r.status === 200 && PAGE_KINDS.has(r.kind) && !r.noindex && paths(r.path));
+  const pages = routes.filter((r) => r.status === 200 && PAGE_KINDS.has(r.kind) && !r.noindex && !isPaginated(r.path) && paths(r.path));
   const feeds = routes.filter((r) => r.status === 200 && r.kind === 'feed' && paths(r.path));
   const { roots, failures } = readSitemaps(dist, sitemaps);
   const expected = new Set(pages.map((r) => decode(r.path)));
