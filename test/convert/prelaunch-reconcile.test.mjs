@@ -497,6 +497,46 @@ test('output.internal-refs: a link exceptions.json keeps as broken on live is li
   assert.equal((await at('/other.less')).code, 1);
 });
 
+test('output.internal-refs: a path a _redirects rule in the build serves is resolved; a 404 rule, a query rule and a path no rule matches are not', async () => {
+  const site = join(root, 'redirected-site');
+  mkdirSync(join(site, 'dist'), { recursive: true });
+  const rules = [
+    '# the review page', '/review https://g.page/r/abc/review 301', '/old/* /new/:splat 301', '/people/:name /team/:name 302!',
+    '/gone /nowhere 404', '/q?a=1 /elsewhere 301', '/ / 200',
+  ];
+  writeFileSync(join(site, 'dist', '_redirects'), `${rules.join('\n')}\n`);
+  const at = (...refs) => run(['--findings', gateFile([failing('output.internal-refs', `${refs.length} reference${refs.length === 1 ? '' : 's'} in the build point at paths no file would serve`, refs.map((r) => `index.html -> ${r}`), 'file')]), '--baseline', baseline, '--plan', bare, '--capture', capture, '--dir', site, '--json']);
+  const ok = await at('/review', '/old/page/deep', '/people/ann');
+  assert.equal(ok.code, 0, ok.stdout);
+  assert.equal(parsed(ok).accepted[0].rows[0].decision, 'a _redirects rule in the build serves it');
+  for (const ref of ['/gone', '/q', '/other', '/reviews', '/old']) assert.equal((await at(ref)).code, 1, `${ref} is still broken`);
+});
+
+test('output.internal-refs: references cut at pre-launch\'s cap are read from the build, and accepted only when each is served by a _redirects rule', async () => {
+  const site = join(root, 'capped-site');
+  const dist = join(site, 'dist');
+  mkdirSync(dist, { recursive: true });
+  writeFileSync(join(dist, '_redirects'), '/review https://g.page/r/abc/review 301\n');
+  writeFileSync(join(dist, 'index.html'), '<a href="/review">r</a><a href="/about/">a</a>');
+  const pages = Array.from({ length: 22 }, (_, i) => `p${i}/index.html`);
+  for (const rel of pages) {
+    mkdirSync(join(dist, rel, '..'), { recursive: true });
+    writeFileSync(join(dist, rel), '<a href="/review?x=1">r</a><script>var u = { href: "/not-a-ref" };</script><a href="https://example.com/x">out</a>');
+  }
+  mkdirSync(join(dist, 'about'), { recursive: true });
+  writeFileSync(join(dist, 'about', 'index.html'), '<a href="/">home</a>');
+  const all = ['index.html', ...pages].map((rel) => `${rel} -> /review`);
+  const at = (count = all.length) => run(['--findings', gateFile([failing('output.internal-refs', `${count} references in the build point at paths no file would serve`, all.slice(0, 20), 'file')]), '--baseline', baseline, '--plan', bare, '--capture', capture, '--dir', site, '--json']);
+  const ok = await at();
+  assert.equal(ok.code, 0, ok.stdout);
+  assert.match(JSON.stringify(parsed(ok).accepted), /3 unlisted references read from the build/);
+  assert.equal((await at(24)).code, 1, 'a count the build does not reproduce stays blocked');
+  writeFileSync(join(dist, 'p21', 'index.html'), '<a href="/review">r</a><a href="/missing/">m</a>');
+  const stray = await at(24);
+  assert.equal(stray.code, 1);
+  assert.match(JSON.stringify(parsed(stray).blocking), /resolve to nothing a _redirects rule or live serves, for example p21\/index\.html -> \/missing/);
+});
+
 test('output.404-page: a 404 without noindex is accepted when live had none and a decision names the check; one live noindexed blocks', async () => {
   const row = '404.html has no noindex, so search engines may index the error page';
   const planFile = planWith('plan-404-noindex', ['d2', 'output.404-page: the 404 page keeps its head, as live']);

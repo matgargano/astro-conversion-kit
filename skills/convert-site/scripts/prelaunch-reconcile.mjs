@@ -7,7 +7,7 @@
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { assertNodeVersion } from './lib/node-version.mjs';
 import { pageHead } from './lib/page-head.mjs';
@@ -346,13 +346,10 @@ const ROWS = {
   'output.internal-refs': (base, value, _detail, env) => {
     const m = /^(\S+) -> (\S+)$/.exec(value);
     if (!m) return null;
-    // Cloudflare's email obfuscation links to /cdn-cgi/l/email-protection and its decode script rewrites them in the
-    // browser; the link is live's own while the build serves that script.
-    const decoded = m[2].startsWith('/cdn-cgi/l/email-protection') && hasEmailDecode(env?.dist);
-    // A link the links gate already accepted as broken on live itself (exceptions.json) is live's own.
-    const brokenOnLive = liveBrokenLinks(env?.dir).has(m[2]);
-    const ok = decoded || brokenOnLive;
-    return [{ text: value, field: 'link', paths: [], ok, reason: ok ? null : 'not a link a script in the build resolves at run time, nor one live itself had broken' }];
+    // A path a _redirects rule in the build serves is a path that resolves: a 301 to the review page, a 200 rewrite.
+    if (redirectServes(env?.dist, m[2])) return [{ text: value, field: 'link', paths: [], ok: true, reason: null, decision: 'a _redirects rule in the build serves it', note: 'served by a _redirects rule' }];
+    const ok = liveOwnLink(env, m[2]);
+    return [{ text: value, field: 'link', paths: [], ok, reason: ok ? null : 'not a link a script in the build resolves at run time, nor one live itself had broken, nor one a _redirects rule serves' }];
   },
   'placeholders.dev-host': (base, value, _detail, env) => {
     const m = /^(.+):(\d+) — (.+)$/.exec(value);
@@ -619,6 +616,38 @@ function hasEmailDecode(dist) {
   return readdirSync(root, { withFileTypes: true }).some((e) => e.isDirectory() && existsSync(join(root, e.name, 'cloudflare-static', 'email-decode.min.js')));
 }
 
+// Cloudflare's email obfuscation links to /cdn-cgi/l/email-protection and its decode script rewrites them in the
+// browser; and a link the links gate accepted as broken on live itself (exceptions.json) is live's own.
+function liveOwnLink(env, path) {
+  return (path.startsWith('/cdn-cgi/l/email-protection') && hasEmailDecode(env?.dist)) || liveBrokenLinks(env?.dir).has(path);
+}
+
+// The rules of <dist>/_redirects that answer a request with a redirect or a rewrite (2xx or 3xx; a 404 rule serves nothing):
+// `from  to  [status]`, # comments, a forced rule written `301!`. A rule that matches on a query string is not read.
+function redirectRules(dist) {
+  const file = dist ? join(dist, '_redirects') : null;
+  if (!file || !existsSync(file)) return [];
+  const rules = [];
+  for (const line of readFileSync(file, 'utf8').split(/\r\n|\r|\n/)) {
+    const t = line.trim();
+    if (t === '' || t.startsWith('#')) continue;
+    const [from, to, status] = t.split(/\s+/);
+    const code = String(status ?? '301').replace(/!$/, '');
+    if (!from?.startsWith('/') || !to || from.includes('?') || !/^[23]\d\d$/.test(code)) continue;
+    const source = from === '/' ? '/' : from.replace(/\/+$/, '');
+    const pattern = source.split('/').map((seg) => seg.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/^:[A-Za-z_]\w*$/, '[^/]+')).join('/');
+    rules.push(new RegExp(`^${pattern}$`));
+  }
+  return rules;
+}
+
+// Does a _redirects rule in the build serve this path? Both sides lose their trailing slash, so /review and /review/ are one
+// path; a splat rule (/old/*) needs something after the slash, so it does not serve /old itself.
+function redirectServes(dist, path) {
+  const clean = normalizePath(path);
+  return redirectRules(dist).some((re) => re.test(clean));
+}
+
 // Does a robots.txt disallow / for every crawler (a User-agent: * group)?
 function wildcardBlocks(text) {
   let agents = [];
@@ -669,11 +698,82 @@ function noSitemapRow(text, base, decisions, env) {
   return { text, ok: true, reason: null, decisions: ids };
 }
 
+// ---- the references pre-launch cut at its listing cap
+const NOT_A_PATH = /^(#|\/\/|[a-z][a-z0-9+.-]*:)/i;
+const REF_ATTRIBUTE = /\b(href|src|poster)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/gi;
+const SRCSET_ATTRIBUTE = /\bsrcset\s*=\s*(?:"([^"]*)"|'([^']*)')/gi;
+const CSS_URL = /url\(\s*(?:"([^"]*)"|'([^']*)'|([^)'"]+))\s*\)/gi;
+const SCRIPT_BODY = /(<script\b(?:\s+[^\s=/><]+(?:\s*=\s*(?:"[^"<]*"|'[^'<]*'|[^\s"'<>]+))?)*\s*>)[\s\S]*?(<\/script\s*>|$)/gi;
+
+function* rawRefs(source) {
+  const body = String(source ?? '').replace(SCRIPT_BODY, '$1$2');
+  for (const f of body.matchAll(REF_ATTRIBUTE)) yield f[2] ?? f[3] ?? f[4] ?? '';
+  for (const f of body.matchAll(SRCSET_ATTRIBUTE)) for (const c of (f[1] ?? f[2] ?? '').split(',')) { const first = c.trim().split(/\s+/)[0]; if (first) yield first; }
+  for (const f of body.matchAll(CSS_URL)) yield f[1] ?? f[2] ?? f[3] ?? '';
+}
+
+function* distFiles(dir, base = dir) {
+  for (const e of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, e.name);
+    if (e.isDirectory()) yield* distFiles(full, base);
+    else yield full.slice(base.length + 1).split(sep).join('/');
+  }
+}
+
+// Every "<file> -> <path>" pair of the build whose root-relative path no file would serve, the way output.internal-refs
+// reads them (hrefs, srcs, posters, srcsets and css url()s; script bodies skipped), or null without a build.
+function unservedRefs(dist) {
+  if (!dist || !existsSync(dist)) return null;
+  const files = [...distFiles(dist)].sort();
+  const set = new Set(files);
+  const served = (path) => {
+    const clean = normalizePath(path);
+    if (clean === '/') return set.has('index.html');
+    const bare = clean.slice(1);
+    return [bare, `${bare}.html`, `${bare}/index.html`, `${bare}/index.htm`].some((c) => set.has(c));
+  };
+  const pairs = new Map();
+  for (const rel of files.filter((f) => /\.(html?|css)$/i.test(f))) {
+    const text = readFileSync(join(dist, rel), 'utf8');
+    for (const ref of rawRefs(text)) {
+      const raw = ref.trim();
+      if (raw === '' || NOT_A_PATH.test(raw)) continue;
+      let url;
+      try { url = new URL(raw, `https://build.invalid/${rel}`); } catch { continue; }
+      if (url.origin !== 'https://build.invalid') continue;
+      const path = normalizePath(url.pathname);
+      if (!served(path)) pairs.set(`${rel} -> ${path}`, path);
+    }
+  }
+  return pairs;
+}
+
+// The row for references the check did not list. The build is read again with the check's own rules; when that finds
+// as many as the summary says, the unlisted ones are known, and each must be served by a _redirects rule or be live's own
+// (the latter on a decision naming the check). Null when the count cannot be reproduced.
+function cappedRefsRow(check, count, decisions, env) {
+  const all = unservedRefs(env?.dist);
+  if (!all || all.size !== count) return null;
+  const listedKeys = new Set(check.evidence.map((e) => String(e.value)));
+  const rest = [...all].filter(([key]) => !listedKeys.has(key));
+  const stray = rest.filter(([, path]) => !redirectServes(env.dist, path) && !liveOwnLink(env, path));
+  const text = check.detail;
+  if (stray.length) return { text, paths: [], ok: false, reason: `${stray.length} of the ${rest.length} unlisted references resolve to nothing a _redirects rule or live serves, for example ${stray[0][0]}` };
+  const byLive = rest.some(([, path]) => !redirectServes(env.dist, path));
+  const decision = byLive ? decisionNaming(decisions, [check.id]) : 'a _redirects rule in the build serves them';
+  if (!decision) return { text, paths: [], ok: false, reason: `the ${rest.length} unlisted references are live's own, but no decision row names ${check.id}` };
+  return { text, field: 'count', paths: [], ok: true, reason: null, decision, note: `${rest.length} unlisted references read from the build: each served by a _redirects rule or live's own` };
+}
+
 // The row standing for the rows pre-launch did not list: accepted when a decision names the check
 // and live had the same count (LIVE_COUNTS).
-function cappedRow(check, count, base, decisions) {
+function cappedRow(check, count, base, decisions, env) {
   const listed = check.evidence.length;
   const decision = decisionNaming(decisions, [check.id]);
+  if (check.id === 'output.internal-refs') {
+    const row = cappedRefsRow(check, count, decisions, env);
+    if (row) return row;
+  }
   const live = LIVE_COUNTS[check.id]?.(base) ?? null;
   if (decision && live === count) {
     return { text: check.detail, field: 'count', paths: [], ok: true, reason: null, decision, note: `${count} rows, ${listed} listed: live had ${live} too` };
@@ -714,7 +814,7 @@ export function reconcile(failing, base, decisions, env = { dir: '.', dist: 'dis
       }
     }
     const count = listedCount(check.detail);
-    if (count > check.evidence.length) rows.push(cappedRow(check, count, base, decisions));
+    if (count > check.evidence.length) rows.push(cappedRow(check, count, base, decisions, env));
     if (rows.every((r) => r.ok)) {
       accepted.push({ id: check.id, rule: 'live', decision: [...new Set(rows.map((r) => r.decision))].join(', '), rows });
     } else blocking.push({ id: check.id, detail: check.detail, rows });
